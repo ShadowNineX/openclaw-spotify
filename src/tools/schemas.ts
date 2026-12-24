@@ -185,7 +185,7 @@ export const uploadPlaylistCoverSchema = Type.Object(
     imageUrl: Type.Optional(
       Type.String({
         description:
-          "Spotify-hosted HTTP(S) image URL (scdn.co or spotifycdn.com) to fetch, convert to JPEG, and upload as the playlist cover. Use imageDataUrl or imageBase64 for other images.",
+          "Public HTTP(S) image URL to fetch, convert to JPEG, and upload as the playlist cover.",
         minLength: 1,
       }),
     ),

@@ -20,9 +20,9 @@ Use these tools for Spotify catalog lookup, the authorized user's playlists, and
 Prefer IDs, URIs, or URLs returned by Spotify tools instead of guessing
 identifiers. Catalog and playlist tools accept the matching item ID, Spotify URI,
 or copied Spotify URL, including localized and embed links. Mutation results include a human-readable playlist name and link when
-Spotify makes that metadata available. For online cover art, pass `imageUrl` using a Spotify image host
-(`scdn.co` or `spotifycdn.com`); use `imageDataUrl` or `imageBase64` for other
-images. The cover tool prepares Spotify-compatible JPEG artwork.
+Spotify makes that metadata available. For online cover art, pass `imageUrl` with any public HTTP(S) image URL;
+`imageDataUrl` and `imageBase64` also work. The cover tool prepares
+Spotify-compatible JPEG artwork.
 
 ## Reading playlists and pages
 

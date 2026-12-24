@@ -6,9 +6,10 @@ verified registry publication dates. Each version links to its relevant commits.
 
 ## [0.1.13] - 2026-12-24
 
-- Restrict playlist cover image downloads to Spotify image hosts
-  (`scdn.co` and `spotifycdn.com`) and validate every redirect against the
-  same allowlist, blocking SSRF to internal and arbitrary hosts.
+- Validate playlist cover image downloads against public internet
+  destinations: any public HTTP(S) image URL is allowed, while loopback,
+  private, link-local, multicast and other non-public IPv4/IPv6 destinations
+  are rejected at the initial URL and on every redirect.
 - Stream cover image downloads with a 12 MB cap, overall and idle timeouts,
   early Content-Length rejection, and a small concurrency limit.
 - Update cover-image documentation, tool descriptions, and regression tests.

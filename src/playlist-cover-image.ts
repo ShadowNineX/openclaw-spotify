@@ -1,10 +1,12 @@
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
+
 const MAX_SPOTIFY_COVER_IMAGE_BODY_BYTES = 256 * 1024;
 const MAX_INPUT_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 const MAX_CONCURRENT_IMAGE_DOWNLOADS = 2;
 const IMAGE_DOWNLOAD_TIMEOUT_MS = 30_000;
 const IMAGE_DOWNLOAD_IDLE_TIMEOUT_MS = 15_000;
-const TRUSTED_COVER_IMAGE_HOST_SUFFIXES = ["scdn.co", "spotifycdn.com"] as const;
 const DEFAULT_COVER_SIZE = 640;
 const DEFAULT_JPEG_QUALITY = 82;
 const JPEG_MAGIC = [0xff, 0xd8, 0xff] as const;
@@ -105,7 +107,7 @@ async function fetchImageBytes(
 ): Promise<Uint8Array> {
   return withImageDownloadSlot(async () => {
     let url = new URL(imageUrl);
-    assertAllowedCoverImageUrl(url);
+    await assertPublicImageUrl(url);
 
     const controller = new AbortController();
     const timeout = setTimeout(
@@ -135,7 +137,7 @@ async function fetchImageBytes(
 
           await response.body?.cancel().catch(() => undefined);
           url = new URL(location, url);
-          assertAllowedCoverImageUrl(url);
+          await assertPublicImageUrl(url);
           continue;
         }
 
@@ -163,7 +165,7 @@ function isRedirectStatus(status: number): boolean {
   );
 }
 
-function assertAllowedCoverImageUrl(url: URL): void {
+async function assertPublicImageUrl(url: URL): Promise<void> {
   if (url.protocol !== "https:" && url.protocol !== "http:") {
     throw new Error("Playlist cover imageUrl must use HTTP or HTTPS.");
   }
@@ -172,23 +174,172 @@ function assertAllowedCoverImageUrl(url: URL): void {
     throw new Error("Playlist cover imageUrl must not include credentials.");
   }
 
-  if (url.port && url.port !== "80" && url.port !== "443") {
-    throw new Error(
-      "Playlist cover imageUrl must use a standard HTTP(S) port.",
-    );
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  const literalFamily = isIP(host);
+
+  if (literalFamily !== 0) {
+    if (!isPublicIpAddress(host, literalFamily)) {
+      throw new Error(
+        "Playlist cover imageUrl must resolve to a public internet address.",
+      );
+    }
+
+    return;
   }
 
-  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  const addresses = await lookup(host, { all: true, verbatim: true }).catch(() => {
+    throw new Error("Could not resolve playlist cover imageUrl host.");
+  });
 
   if (
-    !TRUSTED_COVER_IMAGE_HOST_SUFFIXES.some(
-      (suffix) => host === suffix || host.endsWith(`.${suffix}`),
-    )
+    addresses.length === 0 ||
+    addresses.some((entry) => !isPublicIpAddress(entry.address, entry.family))
   ) {
     throw new Error(
-      "Playlist cover imageUrl must be hosted on a Spotify image domain (scdn.co or spotifycdn.com). Use imageDataUrl or imageBase64 for other images.",
+      "Playlist cover imageUrl must resolve to a public internet address.",
     );
   }
+}
+
+function isPublicIpAddress(address: string, family: number): boolean {
+  if (family === 4) return isPublicIPv4(address);
+  if (family === 6) return isPublicIPv6(address);
+  return false;
+}
+
+function isPublicIPv4(address: string): boolean {
+  const octets = parseIPv4(address);
+
+  if (!octets) return false;
+
+  const [a, b, c] = octets;
+
+  if (a === 0 || a === 10 || a === 127) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 0 && c === 0) return false;
+  if (a === 192 && b === 0 && c === 2) return false;
+  if (a === 192 && b === 88 && c === 99) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 198 && (b === 18 || b === 19)) return false;
+  if (a === 198 && b === 51 && c === 100) return false;
+  if (a === 203 && b === 0 && c === 113) return false;
+  if (a >= 224) return false;
+
+  return true;
+}
+
+function parseIPv4(address: string): [number, number, number, number] | null {
+  const parts = address.split(".");
+
+  if (parts.length !== 4) return null;
+
+  const octets: number[] = [];
+
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const value = Number(part);
+    if (value < 0 || value > 255) return null;
+    octets.push(value);
+  }
+
+  return octets as [number, number, number, number];
+}
+
+function isPublicIPv6(address: string): boolean {
+  const groups = parseIPv6(address);
+
+  if (!groups) return false;
+
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    return false;
+  }
+
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return isPublicIPv4(`${g6 >> 8}.${g6 & 0xff}.${g7 >> 8}.${g7 & 0xff}`);
+  }
+
+  if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    return isPublicIPv4(`${g6 >> 8}.${g6 & 0xff}.${g7 >> 8}.${g7 & 0xff}`);
+  }
+
+  if (g0 === 0x100 && g1 === 0 && g2 === 0 && g3 === 0) return false;
+  if (g0 === 0x2001 && g1 === 0xdb8) return false;
+  if (g0 === 0x2002) return false;
+  if ((g0 & 0xfe00) === 0xfc00) return false;
+  if ((g0 & 0xffc0) === 0xfe80) return false;
+  if ((g0 & 0xffc0) === 0xfec0) return false;
+  if ((g0 & 0xff00) === 0xff00) return false;
+
+  return true;
+}
+
+function parseIPv6(address: string): number[] | null {
+  let input = address.toLowerCase();
+  const zoneIndex = input.indexOf("%");
+
+  if (zoneIndex !== -1) input = input.slice(0, zoneIndex);
+  if (!input.includes(":")) return null;
+
+  const doubleColon = input.indexOf("::");
+
+  if (doubleColon !== -1 && input.indexOf("::", doubleColon + 2) !== -1) {
+    return null;
+  }
+
+  const parseGroups = (
+    value: string,
+    allowIPv4Tail: boolean,
+  ): number[] | null => {
+    if (!value) return [];
+
+    const rawGroups = value.split(":");
+    const groups: number[] = [];
+
+    for (let index = 0; index < rawGroups.length; index += 1) {
+      const raw = rawGroups[index]!;
+
+      if (raw.includes(".")) {
+        if (!allowIPv4Tail || index !== rawGroups.length - 1) return null;
+        const ipv4 = parseIPv4(raw);
+        if (!ipv4) return null;
+        groups.push((ipv4[0] << 8) | ipv4[1], (ipv4[2] << 8) | ipv4[3]);
+        continue;
+      }
+
+      if (!/^[0-9a-f]{1,4}$/.test(raw)) return null;
+      groups.push(parseInt(raw, 16));
+    }
+
+    return groups;
+  };
+
+  if (doubleColon === -1) {
+    const groups = parseGroups(input, true);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parseGroups(input.slice(0, doubleColon), false);
+  const right = parseGroups(input.slice(doubleColon + 2), true);
+
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+
+  if (missing < 1) return null;
+
+  return [...left, ...Array.from({ length: missing }, () => 0), ...right];
 }
 
 async function readImageResponseBytes(
