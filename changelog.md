@@ -4,7 +4,7 @@ Changes are reconstructed from version changes in `package.json` and the Git
 history on `main`. Dates reflect those version changes, rather than independently
 verified registry publication dates. Each version links to its relevant commits.
 
-## Unreleased
+## [0.1.12] - 2026-12-24
 
 - Accept IDs, URIs, share links, localized links, and embed links in track, artist,
   and album lookups. Share localized-link support with playlist and playback tools.
@@ -141,6 +141,7 @@ verified registry publication dates. Each version links to its relevant commits.
 - Add client-credentials access for catalog requests and a PKCE OAuth callback
   flow for user-authorized operations.
 
+[0.1.12]: https://github.com/ShadowNineX/openclaw-spotify/compare/c8a1f4e...main
 [0.1.11]: https://github.com/ShadowNineX/openclaw-spotify/compare/a46ae60...main
 [0.1.10]: https://github.com/ShadowNineX/openclaw-spotify/compare/2426a05...a46ae60
 [0.1.9]: https://github.com/ShadowNineX/openclaw-spotify/compare/766283b...2426a05
