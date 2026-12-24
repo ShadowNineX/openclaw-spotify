@@ -1,4 +1,6 @@
 import { lookup } from "node:dns/promises";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 
 const MAX_SPOTIFY_COVER_IMAGE_BODY_BYTES = 256 * 1024;
@@ -27,6 +29,34 @@ export type PreparedPlaylistCoverImage = {
   source: "base64" | "data-url" | "url";
 };
 
+type HostAddress = {
+  address: string;
+  family: number;
+};
+
+type HostResolver = (hostname: string) => Promise<HostAddress[]>;
+
+export type ImageDownloadResponse = {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body?: AsyncIterable<Uint8Array>;
+  destroy(): void;
+};
+
+export type ImageDownloadTarget = HostAddress & {
+  signal: AbortSignal;
+};
+
+export type ImageDownloadRequest = (
+  url: URL,
+  target: ImageDownloadTarget,
+) => Promise<ImageDownloadResponse>;
+
+export type PlaylistCoverImageOptions = {
+  request?: ImageDownloadRequest;
+  resolveHost?: HostResolver;
+};
+
 type ResolvedPlaylistCoverImageInput = {
   bytes: Uint8Array;
   source: PreparedPlaylistCoverImage["source"];
@@ -34,12 +64,9 @@ type ResolvedPlaylistCoverImageInput = {
 
 export async function preparePlaylistCoverImage(
   input: PlaylistCoverImageInput,
-  fetchImplementation: typeof fetch = fetch,
+  options: PlaylistCoverImageOptions = {},
 ): Promise<PreparedPlaylistCoverImage> {
-  const resolvedInput = await resolvePlaylistCoverImageInput(
-    input,
-    fetchImplementation,
-  );
+  const resolvedInput = await resolvePlaylistCoverImageInput(input, options);
   const processImage = input.processImage !== false;
 
   if (!processImage) {
@@ -67,7 +94,7 @@ export async function preparePlaylistCoverImage(
 
 async function resolvePlaylistCoverImageInput(
   input: PlaylistCoverImageInput,
-  fetchImplementation: typeof fetch,
+  options: PlaylistCoverImageOptions,
 ): Promise<ResolvedPlaylistCoverImageInput> {
   const sources = [
     input.imageBase64 ? "imageBase64" : undefined,
@@ -83,7 +110,7 @@ async function resolvePlaylistCoverImageInput(
 
   if (input.imageUrl) {
     return {
-      bytes: await fetchImageBytes(input.imageUrl, fetchImplementation),
+      bytes: await fetchImageBytes(input.imageUrl, options),
       source: "url",
     };
   }
@@ -101,13 +128,67 @@ async function resolvePlaylistCoverImageInput(
   };
 }
 
+const defaultResolveHost: HostResolver = (hostname) =>
+  lookup(hostname, { all: true, verbatim: true });
+
+const defaultImageDownloadRequest: ImageDownloadRequest = (url, target) =>
+  new Promise((resolve, reject) => {
+    const requestFunction =
+      url.protocol === "https:" ? httpsRequest : httpRequest;
+    const hostname = url.hostname.replace(/^\[|\]$/g, "");
+    const request = requestFunction(
+      {
+        protocol: url.protocol,
+        hostname,
+        port: url.port ? Number(url.port) : undefined,
+        path: `${url.pathname}${url.search}`,
+        method: "GET",
+        headers: {
+          Accept: "image/*,*/*;q=0.8",
+          "User-Agent": "openclaw-spotify",
+        },
+        signal: target.signal,
+        lookup: ((
+          _hostname: string,
+          lookupOptions: unknown,
+          callback: (...args: unknown[]) => void,
+        ) => {
+          const wantsAll =
+            typeof lookupOptions === "object" &&
+            lookupOptions !== null &&
+            (lookupOptions as { all?: boolean }).all === true;
+
+          if (wantsAll) {
+            callback(null, [{ address: target.address, family: target.family }]);
+          } else {
+            callback(null, target.address, target.family);
+          }
+        }) as never,
+      },
+      (response) => {
+        resolve({
+          status: response.statusCode ?? 0,
+          headers: response.headers,
+          body: response as AsyncIterable<Uint8Array>,
+          destroy: () => response.destroy(),
+        });
+      },
+    );
+
+    request.on("error", reject);
+    request.end();
+  });
+
 async function fetchImageBytes(
   imageUrl: string,
-  fetchImplementation: typeof fetch,
+  options: PlaylistCoverImageOptions,
 ): Promise<Uint8Array> {
+  const request = options.request ?? defaultImageDownloadRequest;
+  const resolveHost = options.resolveHost ?? defaultResolveHost;
+
   return withImageDownloadSlot(async () => {
     let url = new URL(imageUrl);
-    await assertPublicImageUrl(url);
+    let target = await resolvePublicImageTarget(url, resolveHost);
 
     const controller = new AbortController();
     const timeout = setTimeout(
@@ -117,17 +198,19 @@ async function fetchImageBytes(
 
     try {
       for (let redirects = 0; ; redirects += 1) {
-        const response = await fetchImplementation(url, {
-          redirect: "manual",
+        const response = await request(url, {
+          ...target,
           signal: controller.signal,
         });
 
         if (isRedirectStatus(response.status)) {
           if (redirects >= MAX_REDIRECTS) {
+            response.destroy();
             throw new Error("Playlist cover image URL redirected too many times.");
           }
 
-          const location = response.headers.get("location");
+          const location = getResponseHeader(response.headers, "location");
+          response.destroy();
 
           if (!location) {
             throw new Error(
@@ -135,13 +218,13 @@ async function fetchImageBytes(
             );
           }
 
-          await response.body?.cancel().catch(() => undefined);
           url = new URL(location, url);
-          await assertPublicImageUrl(url);
+          target = await resolvePublicImageTarget(url, resolveHost);
           continue;
         }
 
-        if (!response.ok) {
+        if (response.status < 200 || response.status >= 300) {
+          response.destroy();
           throw new Error(
             `Failed to fetch playlist cover image: HTTP ${response.status}.`,
           );
@@ -155,6 +238,19 @@ async function fetchImageBytes(
   });
 }
 
+function getResponseHeader(
+  headers: Record<string, string | string[] | undefined>,
+  name: string,
+): string | null {
+  const value = headers[name.toLowerCase()];
+
+  if (Array.isArray(value)) {
+    return value[0] ?? null;
+  }
+
+  return value ?? null;
+}
+
 function isRedirectStatus(status: number): boolean {
   return (
     status === 301 ||
@@ -165,7 +261,10 @@ function isRedirectStatus(status: number): boolean {
   );
 }
 
-async function assertPublicImageUrl(url: URL): Promise<void> {
+async function resolvePublicImageTarget(
+  url: URL,
+  resolveHost: HostResolver,
+): Promise<HostAddress> {
   if (url.protocol !== "https:" && url.protocol !== "http:") {
     throw new Error("Playlist cover imageUrl must use HTTP or HTTPS.");
   }
@@ -184,10 +283,10 @@ async function assertPublicImageUrl(url: URL): Promise<void> {
       );
     }
 
-    return;
+    return { address: host, family: literalFamily };
   }
 
-  const addresses = await lookup(host, { all: true, verbatim: true }).catch(() => {
+  const addresses = await resolveHost(host).catch(() => {
     throw new Error("Could not resolve playlist cover imageUrl host.");
   });
 
@@ -199,6 +298,8 @@ async function assertPublicImageUrl(url: URL): Promise<void> {
       "Playlist cover imageUrl must resolve to a public internet address.",
     );
   }
+
+  return addresses[0]!;
 }
 
 function isPublicIpAddress(address: string, family: number): boolean {
@@ -343,10 +444,10 @@ function parseIPv6(address: string): number[] | null {
 }
 
 async function readImageResponseBytes(
-  response: Response,
+  response: ImageDownloadResponse,
   controller: AbortController,
 ): Promise<Uint8Array> {
-  const contentLength = response.headers.get("content-length");
+  const contentLength = getResponseHeader(response.headers, "content-length");
 
   if (contentLength !== null) {
     const declaredLength = Number(contentLength);
@@ -355,27 +456,23 @@ async function readImageResponseBytes(
       Number.isFinite(declaredLength) &&
       declaredLength > MAX_INPUT_IMAGE_BYTES
     ) {
+      response.destroy();
       throw new Error("Playlist cover image input is larger than 12 MB.");
     }
   }
 
   if (!response.body) {
-    const bytes = new Uint8Array(await response.arrayBuffer());
-
-    if (bytes.byteLength > MAX_INPUT_IMAGE_BYTES) {
-      throw new Error("Playlist cover image input is larger than 12 MB.");
-    }
-
-    return bytes;
+    response.destroy();
+    throw new Error("Playlist cover image response had no body.");
   }
 
-  const reader = response.body.getReader() as unknown as ImageReader;
+  const iterator = response.body[Symbol.asyncIterator]();
   const chunks: Uint8Array[] = [];
   let total = 0;
 
   try {
     for (;;) {
-      const { done, value } = await readChunkWithIdleTimeout(reader, controller);
+      const { done, value } = await readChunkWithIdleTimeout(iterator, controller);
 
       if (done) {
         break;
@@ -388,38 +485,32 @@ async function readImageResponseBytes(
       total += value.byteLength;
 
       if (total > MAX_INPUT_IMAGE_BYTES) {
-        await reader.cancel().catch(() => undefined);
+        controller.abort();
+        response.destroy();
         throw new Error("Playlist cover image input is larger than 12 MB.");
       }
 
       chunks.push(value);
     }
   } finally {
-    reader.releaseLock();
+    await iterator.return?.().catch(() => undefined);
   }
 
   return concatChunks(chunks, total);
 }
 
-type ImageReader = {
-  read(): Promise<{ done: boolean; value?: Uint8Array }>;
-  cancel(): Promise<void>;
-  releaseLock(): void;
-};
-
 async function readChunkWithIdleTimeout(
-  reader: ImageReader,
+  reader: AsyncIterator<Uint8Array>,
   controller: AbortController,
-): Promise<{ done: boolean; value?: Uint8Array }> {
+): Promise<IteratorResult<Uint8Array>> {
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
   try {
     return await Promise.race([
-      reader.read(),
+      reader.next(),
       new Promise<never>((_, reject) => {
         idleTimer = setTimeout(() => {
           controller.abort();
-          void reader.cancel().catch(() => undefined);
           reject(new Error("Playlist cover image download timed out."));
         }, IMAGE_DOWNLOAD_IDLE_TIMEOUT_MS);
       }),

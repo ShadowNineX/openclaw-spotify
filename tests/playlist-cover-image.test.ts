@@ -1,9 +1,51 @@
 import { describe, expect, it } from "vitest";
 
-import { preparePlaylistCoverImage } from "../src/playlist-cover-image";
+import {
+  preparePlaylistCoverImage,
+  type ImageDownloadRequest,
+  type ImageDownloadResponse,
+} from "../src/playlist-cover-image";
 
 const ONE_PIXEL_JPEG_BASE64 =
   "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAH/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAEFAqf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/ASP/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/ASP/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAY/Aqf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAE/IX//2gAMAwEAAgADAAAAEP/EFBQRAQAAAAAAAAAAAAAAAAAAABD/2gAIAQMBAT8QH//EFBQRAQAAAAAAAAAAAAAAAAAAABD/2gAIAQIBAT8QH//EFBABAQAAAAAAAAAAAAAAAAAAARD/2gAIAQEAAT8QH//Z";
+
+function makeResponse(
+  status: number,
+  body?: Uint8Array,
+  headers: Record<string, string> = {},
+): ImageDownloadResponse {
+  return {
+    status,
+    headers,
+    body: body
+      ? {
+          async *[Symbol.asyncIterator]() {
+            yield body;
+          },
+        }
+      : undefined,
+    destroy: () => undefined,
+  };
+}
+
+function makeStreamingResponse(
+  status: number,
+  chunks: Uint8Array[],
+  headers: Record<string, string> = {},
+): ImageDownloadResponse {
+  return {
+    status,
+    headers,
+    body: {
+      async *[Symbol.asyncIterator]() {
+        for (const chunk of chunks) {
+          yield chunk;
+        }
+      },
+    },
+    destroy: () => undefined,
+  };
+}
 
 describe("playlist cover image preparation", () => {
   it("passes through raw JPEG base64 when processing is disabled", async () => {
@@ -43,10 +85,10 @@ describe("playlist cover image preparation", () => {
 
   it("rejects internal or non-HTTP cover image URLs before fetching", async () => {
     const calls: string[] = [];
-    const fetchImpl = (async (input: string | URL | Request) => {
-      calls.push(String(input));
-      return new Response(null, { status: 500 });
-    }) as unknown as typeof fetch;
+    const request: ImageDownloadRequest = async (url) => {
+      calls.push(url.toString());
+      return makeResponse(500);
+    };
 
     for (const imageUrl of [
       "http://127.0.0.1/cover.jpg",
@@ -57,7 +99,7 @@ describe("playlist cover image preparation", () => {
       "http://[fe80::1]/cover.jpg",
     ]) {
       await expect(
-        preparePlaylistCoverImage({ imageUrl, processImage: false }, fetchImpl),
+        preparePlaylistCoverImage({ imageUrl, processImage: false }, { request }),
       ).rejects.toThrow("public internet address");
     }
 
@@ -65,104 +107,162 @@ describe("playlist cover image preparation", () => {
   });
 
   it("rejects cover image URLs with credentials or bad schemes", async () => {
-    const fetchImpl = (async () => new Response(null, { status: 500 })) as unknown as typeof fetch;
+    const request: ImageDownloadRequest = async () => makeResponse(500);
 
     await expect(
       preparePlaylistCoverImage(
         { imageUrl: "file:///etc/passwd", processImage: false },
-        fetchImpl,
+        { request },
       ),
     ).rejects.toThrow("must use HTTP or HTTPS");
 
     await expect(
       preparePlaylistCoverImage(
         { imageUrl: "https://user:pass@i.scdn.co/image/cover", processImage: false },
-        fetchImpl,
+        { request },
       ),
     ).rejects.toThrow("must not include credentials");
-
   });
 
-  it("fetches public cover image URLs with manual redirects and a signal", async () => {
+  it("pins the validated DNS address while keeping the original hostname", async () => {
     const jpeg = Buffer.from(ONE_PIXEL_JPEG_BASE64, "base64");
-    let seenInit: RequestInit | undefined;
-    const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
-      seenInit = init;
-      return new Response(jpeg, { status: 200 });
-    }) as unknown as typeof fetch;
+    let seenHostname: string | undefined;
+    let seenAddress: string | undefined;
+    let seenFamily: number | undefined;
+    let seenSignal: AbortSignal | undefined;
+    let resolveCalls = 0;
+
+    const request: ImageDownloadRequest = async (url, target) => {
+      seenHostname = url.hostname;
+      seenAddress = target.address;
+      seenFamily = target.family;
+      seenSignal = target.signal;
+      return makeResponse(200, jpeg);
+    };
 
     await expect(
       preparePlaylistCoverImage(
-        { imageUrl: "https://93.184.216.34/image/cover", processImage: false },
-        fetchImpl,
+        { imageUrl: "https://images.example.com/cover.jpg", processImage: false },
+        {
+          request,
+          resolveHost: async () => {
+            resolveCalls += 1;
+            if (resolveCalls === 1) {
+              return [{ address: "93.184.216.34", family: 4 }];
+            }
+            // A second lookup would return an internal address; the pinned
+            // connection must never trigger another lookup.
+            return [{ address: "10.0.0.5", family: 4 }];
+          },
+        },
       ),
     ).resolves.toMatchObject({ source: "url", processed: false });
 
-    expect(seenInit?.redirect).toBe("manual");
-    expect(seenInit?.signal).toBeInstanceOf(AbortSignal);
+    expect(seenHostname).toBe("images.example.com");
+    expect(seenAddress).toBe("93.184.216.34");
+    expect(seenFamily).toBe(4);
+    expect(seenSignal).toBeInstanceOf(AbortSignal);
+    expect(resolveCalls).toBe(1);
+  });
+
+  it("rejects a hostname when any resolved address is non-public", async () => {
+    const request: ImageDownloadRequest = async () => makeResponse(200);
+
+    await expect(
+      preparePlaylistCoverImage(
+        { imageUrl: "https://rebind.example.com/cover.jpg", processImage: false },
+        {
+          request,
+          resolveHost: async () => [
+            { address: "93.184.216.34", family: 4 },
+            { address: "127.0.0.1", family: 4 },
+          ],
+        },
+      ),
+    ).rejects.toThrow("public internet address");
   });
 
   it("blocks redirects to internal hosts", async () => {
     const calls: string[] = [];
-    const fetchImpl = (async (input: string | URL | Request) => {
-      calls.push(String(input));
-      return new Response(null, {
-        status: 302,
-        headers: { location: "http://169.254.169.254/latest/meta-data" },
+    const request: ImageDownloadRequest = async (url) => {
+      calls.push(url.toString());
+      return makeResponse(302, undefined, {
+        location: "http://169.254.169.254/latest/meta-data",
       });
-    }) as unknown as typeof fetch;
+    };
 
     await expect(
       preparePlaylistCoverImage(
         { imageUrl: "https://93.184.216.34/image/cover", processImage: false },
-        fetchImpl,
+        { request },
       ),
     ).rejects.toThrow("public internet address");
 
     expect(calls).toHaveLength(1);
   });
 
-  it("follows redirects between public hosts", async () => {
+  it("follows redirects between public hosts and pins each hop", async () => {
     const jpeg = Buffer.from(ONE_PIXEL_JPEG_BASE64, "base64");
     const calls: string[] = [];
-    const fetchImpl = (async (input: string | URL | Request) => {
-      calls.push(String(input));
+    const addresses: string[] = [];
+    const request: ImageDownloadRequest = async (url, target) => {
+      calls.push(url.toString());
+      addresses.push(target.address);
       if (calls.length === 1) {
-        return new Response(null, {
-          status: 302,
-          headers: { location: "https://1.1.1.1/cover.jpg" },
+        return makeResponse(302, undefined, {
+          location: "https://cdn.example.net/cover.jpg",
         });
       }
-      return new Response(jpeg, { status: 200 });
-    }) as unknown as typeof fetch;
+      return makeResponse(200, jpeg);
+    };
 
     await expect(
       preparePlaylistCoverImage(
-        { imageUrl: "https://93.184.216.34/image/cover", processImage: false },
-        fetchImpl,
+        { imageUrl: "https://images.example.com/cover.jpg", processImage: false },
+        {
+          request,
+          resolveHost: async (hostname) =>
+            hostname === "images.example.com"
+              ? [{ address: "93.184.216.34", family: 4 }]
+              : [{ address: "1.1.1.1", family: 4 }],
+        },
       ),
     ).resolves.toMatchObject({ source: "url" });
 
     expect(calls).toHaveLength(2);
+    expect(addresses).toEqual(["93.184.216.34", "1.1.1.1"]);
   });
 
   it("rejects oversized streamed responses without Content-Length", async () => {
-    const fetchImpl = (async () =>
-      new Response(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(new Uint8Array(13 * 1024 * 1024));
-            controller.close();
-          },
-        }),
-        { status: 200 },
-      )) as unknown as typeof fetch;
+    const request: ImageDownloadRequest = async () =>
+      makeStreamingResponse(200, [new Uint8Array(13 * 1024 * 1024)]);
 
     await expect(
       preparePlaylistCoverImage(
         { imageUrl: "https://93.184.216.34/image/huge", processImage: false },
-        fetchImpl,
+        { request },
       ),
     ).rejects.toThrow("larger than 12 MB");
+  });
+
+  it("rejects responses that declare an oversized Content-Length", async () => {
+    let destroyed = false;
+    const request: ImageDownloadRequest = async () => ({
+      status: 200,
+      headers: { "content-length": String(13 * 1024 * 1024) },
+      body: undefined,
+      destroy: () => {
+        destroyed = true;
+      },
+    });
+
+    await expect(
+      preparePlaylistCoverImage(
+        { imageUrl: "https://93.184.216.34/image/huge", processImage: false },
+        { request },
+      ),
+    ).rejects.toThrow("larger than 12 MB");
+
+    expect(destroyed).toBe(true);
   });
 });

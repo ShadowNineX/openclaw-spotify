@@ -4,6 +4,14 @@ Changes are reconstructed from version changes in `package.json` and the Git
 history on `main`. Dates reflect those version changes, rather than independently
 verified registry publication dates. Each version links to its relevant commits.
 
+## [0.1.14] - 2026-12-24
+
+- Pin playlist cover image connections to the validated DNS address, keeping
+  the original hostname for the Host header, TLS SNI, and certificate
+  verification, so a second lookup cannot rebind to an internal host.
+- Re-resolve and pin every redirect hop, and cover DNS-rebinding, redirect,
+  and response-size behavior with regression tests.
+
 ## [0.1.13] - 2026-12-24
 
 - Validate playlist cover image downloads against public internet

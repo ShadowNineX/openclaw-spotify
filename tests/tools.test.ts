@@ -730,6 +730,7 @@ describe("Spotify tool plugin metadata", () => {
         params: {
           id: string;
           imageUrl?: string;
+          imageDataUrl?: string;
           processImage?: boolean;
           quality?: number;
           size?: number;
@@ -747,17 +748,6 @@ describe("Spotify tool plugin metadata", () => {
 
     globalThis.fetch = (async (url, init) => {
       const href = url instanceof Request ? url.url : String(url);
-
-      if (href === "https://93.184.216.34/cover.svg") {
-        return new Response(
-          '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#f7b733"/></svg>',
-          {
-            headers: {
-              "content-type": "image/svg+xml",
-            },
-          },
-        );
-      }
 
       if (href === "https://accounts.spotify.com/api/token") {
         return new Response(
@@ -788,7 +778,7 @@ describe("Spotify tool plugin metadata", () => {
         uploadCoverTool.execute(
           {
             id: "playlist-1",
-            imageUrl: "https://93.184.216.34/cover.svg",
+            imageDataUrl: "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzMiIgaGVpZ2h0PSIzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiBmaWxsPSIjZjdiNzMzIi8+PC9zdmc+",
             size: 128,
             quality: 80,
           },
@@ -804,7 +794,7 @@ describe("Spotify tool plugin metadata", () => {
         uploaded: true,
         image: {
           processed: true,
-          source: "url",
+          source: "data-url",
         },
       });
     } finally {
