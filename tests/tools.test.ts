@@ -748,7 +748,7 @@ describe("Spotify tool plugin metadata", () => {
     globalThis.fetch = (async (url, init) => {
       const href = url instanceof Request ? url.url : String(url);
 
-      if (href === "https://example.com/cover.svg") {
+      if (href === "https://i.scdn.co/cover.svg") {
         return new Response(
           '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#f7b733"/></svg>',
           {
@@ -788,7 +788,7 @@ describe("Spotify tool plugin metadata", () => {
         uploadCoverTool.execute(
           {
             id: "playlist-1",
-            imageUrl: "https://example.com/cover.svg",
+            imageUrl: "https://i.scdn.co/cover.svg",
             size: 128,
             quality: 80,
           },

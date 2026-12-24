@@ -4,6 +4,15 @@ Changes are reconstructed from version changes in `package.json` and the Git
 history on `main`. Dates reflect those version changes, rather than independently
 verified registry publication dates. Each version links to its relevant commits.
 
+## [0.1.13] - 2026-12-24
+
+- Restrict playlist cover image downloads to Spotify image hosts
+  (`scdn.co` and `spotifycdn.com`) and validate every redirect against the
+  same allowlist, blocking SSRF to internal and arbitrary hosts.
+- Stream cover image downloads with a 12 MB cap, overall and idle timeouts,
+  early Content-Length rejection, and a small concurrency limit.
+- Update cover-image documentation, tool descriptions, and regression tests.
+
 ## [0.1.12] - 2026-12-24
 
 - Accept IDs, URIs, share links, localized links, and embed links in track, artist,
@@ -141,6 +150,7 @@ verified registry publication dates. Each version links to its relevant commits.
 - Add client-credentials access for catalog requests and a PKCE OAuth callback
   flow for user-authorized operations.
 
+[0.1.13]: https://github.com/ShadowNineX/openclaw-spotify/compare/878376d...main
 [0.1.12]: https://github.com/ShadowNineX/openclaw-spotify/compare/c8a1f4e...main
 [0.1.11]: https://github.com/ShadowNineX/openclaw-spotify/compare/a46ae60...main
 [0.1.10]: https://github.com/ShadowNineX/openclaw-spotify/compare/2426a05...a46ae60

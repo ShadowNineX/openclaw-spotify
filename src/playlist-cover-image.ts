@@ -1,5 +1,10 @@
 const MAX_SPOTIFY_COVER_IMAGE_BODY_BYTES = 256 * 1024;
 const MAX_INPUT_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_REDIRECTS = 3;
+const MAX_CONCURRENT_IMAGE_DOWNLOADS = 2;
+const IMAGE_DOWNLOAD_TIMEOUT_MS = 30_000;
+const IMAGE_DOWNLOAD_IDLE_TIMEOUT_MS = 15_000;
+const TRUSTED_COVER_IMAGE_HOST_SUFFIXES = ["scdn.co", "spotifycdn.com"] as const;
 const DEFAULT_COVER_SIZE = 640;
 const DEFAULT_JPEG_QUALITY = 82;
 const JPEG_MAGIC = [0xff, 0xd8, 0xff] as const;
@@ -98,33 +103,211 @@ async function fetchImageBytes(
   imageUrl: string,
   fetchImplementation: typeof fetch,
 ): Promise<Uint8Array> {
-  const url = new URL(imageUrl);
+  return withImageDownloadSlot(async () => {
+    let url = new URL(imageUrl);
+    assertAllowedCoverImageUrl(url);
 
+    const controller = new AbortController();
+    const timeout = setTimeout(
+      () => controller.abort(),
+      IMAGE_DOWNLOAD_TIMEOUT_MS,
+    );
+
+    try {
+      for (let redirects = 0; ; redirects += 1) {
+        const response = await fetchImplementation(url, {
+          redirect: "manual",
+          signal: controller.signal,
+        });
+
+        if (isRedirectStatus(response.status)) {
+          if (redirects >= MAX_REDIRECTS) {
+            throw new Error("Playlist cover image URL redirected too many times.");
+          }
+
+          const location = response.headers.get("location");
+
+          if (!location) {
+            throw new Error(
+              "Playlist cover image URL returned a redirect without a location.",
+            );
+          }
+
+          await response.body?.cancel().catch(() => undefined);
+          url = new URL(location, url);
+          assertAllowedCoverImageUrl(url);
+          continue;
+        }
+
+        if (!response.ok) {
+          throw new Error(
+            `Failed to fetch playlist cover image: HTTP ${response.status}.`,
+          );
+        }
+
+        return await readImageResponseBytes(response, controller);
+      }
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+}
+
+function isRedirectStatus(status: number): boolean {
+  return (
+    status === 301 ||
+    status === 302 ||
+    status === 303 ||
+    status === 307 ||
+    status === 308
+  );
+}
+
+function assertAllowedCoverImageUrl(url: URL): void {
   if (url.protocol !== "https:" && url.protocol !== "http:") {
     throw new Error("Playlist cover imageUrl must use HTTP or HTTPS.");
   }
 
-  const response = await fetchImplementation(url);
+  if (url.username || url.password) {
+    throw new Error("Playlist cover imageUrl must not include credentials.");
+  }
 
-  if (!response.ok) {
+  if (url.port && url.port !== "80" && url.port !== "443") {
     throw new Error(
-      `Failed to fetch playlist cover image: HTTP ${response.status}.`,
+      "Playlist cover imageUrl must use a standard HTTP(S) port.",
     );
   }
 
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+
+  if (
+    !TRUSTED_COVER_IMAGE_HOST_SUFFIXES.some(
+      (suffix) => host === suffix || host.endsWith(`.${suffix}`),
+    )
+  ) {
+    throw new Error(
+      "Playlist cover imageUrl must be hosted on a Spotify image domain (scdn.co or spotifycdn.com). Use imageDataUrl or imageBase64 for other images.",
+    );
+  }
+}
+
+async function readImageResponseBytes(
+  response: Response,
+  controller: AbortController,
+): Promise<Uint8Array> {
   const contentLength = response.headers.get("content-length");
 
-  if (contentLength && Number(contentLength) > MAX_INPUT_IMAGE_BYTES) {
-    throw new Error("Playlist cover image input is larger than 12 MB.");
+  if (contentLength !== null) {
+    const declaredLength = Number(contentLength);
+
+    if (
+      Number.isFinite(declaredLength) &&
+      declaredLength > MAX_INPUT_IMAGE_BYTES
+    ) {
+      throw new Error("Playlist cover image input is larger than 12 MB.");
+    }
   }
 
-  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (!response.body) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
 
-  if (bytes.byteLength > MAX_INPUT_IMAGE_BYTES) {
-    throw new Error("Playlist cover image input is larger than 12 MB.");
+    if (bytes.byteLength > MAX_INPUT_IMAGE_BYTES) {
+      throw new Error("Playlist cover image input is larger than 12 MB.");
+    }
+
+    return bytes;
+  }
+
+  const reader = response.body.getReader() as unknown as ImageReader;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await readChunkWithIdleTimeout(reader, controller);
+
+      if (done) {
+        break;
+      }
+
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+
+      total += value.byteLength;
+
+      if (total > MAX_INPUT_IMAGE_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error("Playlist cover image input is larger than 12 MB.");
+      }
+
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return concatChunks(chunks, total);
+}
+
+type ImageReader = {
+  read(): Promise<{ done: boolean; value?: Uint8Array }>;
+  cancel(): Promise<void>;
+  releaseLock(): void;
+};
+
+async function readChunkWithIdleTimeout(
+  reader: ImageReader,
+  controller: AbortController,
+): Promise<{ done: boolean; value?: Uint8Array }> {
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        idleTimer = setTimeout(() => {
+          controller.abort();
+          void reader.cancel().catch(() => undefined);
+          reject(new Error("Playlist cover image download timed out."));
+        }, IMAGE_DOWNLOAD_IDLE_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+    }
+  }
+}
+
+function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array {
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
   }
 
   return bytes;
+}
+
+let activeImageDownloads = 0;
+const imageDownloadWaiters: Array<() => void> = [];
+
+async function withImageDownloadSlot<T>(task: () => Promise<T>): Promise<T> {
+  while (activeImageDownloads >= MAX_CONCURRENT_IMAGE_DOWNLOADS) {
+    await new Promise<void>((resolve) => imageDownloadWaiters.push(resolve));
+  }
+
+  activeImageDownloads += 1;
+
+  try {
+    return await task();
+  } finally {
+    activeImageDownloads -= 1;
+    imageDownloadWaiters.shift()?.();
+  }
 }
 
 function decodeDataUrl(dataUrl: string): Uint8Array {
